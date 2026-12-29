@@ -1,2111 +1,544 @@
 # Flutter Permissions & Platform Configuration Guide
 
-> A practical, developer-focused reference for understanding, configuring, requesting, testing, and shipping platform permissions and platform capabilities in Flutter applications.
+> A production-focused reference for configuring, requesting, auditing, and shipping Android and iOS permissions in Flutter apps.
 
-**Document type:** Developer Documentation  
-**Audience:** Flutter developers, mobile developers, technical leads, and contributors  
-**Platforms:** Android and iOS  
-**Scope:** Permissions, native configuration, runtime handling, testing, privacy, and store-readiness
+**Baseline:** `permission_handler ^13.1.0` · Android API 24–36 · iOS 15–18+ (always verify breaking changes in each plugin's changelog before upgrading)  
+**Platforms:** Android & iOS  
+**Scope:** Native configuration, API-level differences, runtime handling, store compliance, debugging, and production checklists
 
 ---
 
 ## Table of Contents
 
-1. [Introduction](#1-introduction)
-2. [What Is a Platform Permission?](#2-what-is-a-native-permission)
-3. [How Flutter, Android, and iOS Work Together](#3-how-flutter-android-and-ios-work-together)
-4. [Permission Lifecycle](#4-permission-lifecycle)
-5. [Before Adding a Flutter Package](#5-before-adding-a-flutter-package)
-6. [Android Permission Configuration](#6-android-permission-configuration)
-7. [iOS Permission Configuration](#7-ios-permission-configuration)
-8. [Runtime Permission Handling in Flutter](#8-runtime-permission-handling-in-flutter)
-9. [Feature-by-Feature Permission Guide](#9-feature-by-feature-permission-guide)
-10. [Common Flutter Packages](#10-common-flutter-packages)
-11. [Permission UX Guidelines](#11-permission-ux-guidelines)
-12. [Security and Privacy](#12-security-and-privacy)
-13. [Testing Permissions](#13-testing-permissions)
-14. [Troubleshooting](#14-troubleshooting)
-15. [App Store and Google Play Considerations](#15-app-store-and-google-play-considerations)
-16. [Recommended Project Structure](#16-recommended-project-structure)
-17. [Permission Matrix](#17-permission-matrix)
-18. [Production Checklist](#18-production-checklist)
-19. [Frequently Asked Questions](#19-frequently-asked-questions)
-20. [Key Principles](#20-key-principles)
-21. [References](#21-references)
+1. [Core Mental Model](#1-core-mental-model)
+2. [Permission Lifecycle & UX](#2-permission-lifecycle--ux)
+3. [Android Configuration](#3-android-configuration)
+4. [iOS Configuration](#4-ios-configuration)
+5. [Runtime Handling in Flutter](#5-runtime-handling-in-flutter)
+6. [Feature-by-Feature Reference](#6-feature-by-feature-reference)
+7. [Common Flutter Packages](#7-common-flutter-packages)
+8. [Debugging & Release Gotchas](#8-debugging--release-gotchas)
+9. [Security, Privacy & Store Compliance](#9-security-privacy--store-compliance)
+10. [Testing Checklist](#10-testing-checklist)
+11. [Recommended Project Structure](#11-recommended-project-structure)
+12. [Production Checklist & Team Record](#12-production-checklist--team-record)
+13. [References](#13-references)
 
 ---
 
-# 1. Introduction
+## 1. Core Mental Model
 
-Flutter allows developers to build applications using Dart while targeting Android and iOS from a shared codebase.
+Flutter does not bypass OS security controls. Installing a plugin (e.g., `camera`, `geolocator`, `permission_handler`) never grants access on its own.
 
-However, many application features interact with operating-system capabilities that are controlled by Android or iOS.
+Four separate layers are often confused:
 
-Examples include:
-
-- Camera
-- Photos and videos
-- Microphone
-- Location
-- Notifications
-- Bluetooth
-- Contacts
-- Calendar
-- Biometrics
-- Speech recognition
-- Background services
-- Tracking
-- Files and external storage
-
-These capabilities are not controlled exclusively by Flutter.
-
-A typical integration looks like this:
-
-```text
-Flutter application
-        |
-        v
-Flutter package/plugin
-        |
-        v
-Native Android / iOS API
-        |
-        v
-Operating-system permission
-        |
-        v
-User decision
-        |
-        v
-Feature access
-```
-
-Therefore, installing a package is only one part of a native integration.
-
-A reliable implementation normally requires:
-
-1. Understanding what native capability the package uses.
-2. Configuring the Android platform when required.
-3. Configuring the iOS platform when required.
-4. Requesting runtime permission when required.
-5. Handling denial and restricted states.
-6. Testing the feature on real devices.
-7. Reviewing privacy and store requirements before release.
+| Layer | Purpose | Example |
+|---|---|---|
+| **Flutter package** | Dart bridge to native platform APIs | `camera`, `geolocator`, `local_auth` |
+| **Static declaration** | Tells the OS what the app may access | `AndroidManifest.xml` `<uses-permission>`, `Info.plist` usage keys |
+| **Capability / Entitlement** | Non-permission platform setup | Push Notifications, Associated Domains, `UIBackgroundModes`, `FlutterFragmentActivity` |
+| **Runtime permission** | Prompts the user when the OS requires explicit consent | Camera, Location, Notifications (Android 13+/iOS), Microphone |
 
 ---
 
-# 2. What Is a Platform Permission?
+## 2. Permission Lifecycle & UX
 
-A platform permission is authorization controlled by the operating system that allows an application to access a protected device capability or user data.
-
-For example:
+Follow **ask-in-context** — never batch-request permissions on app launch.
 
 ```text
-Camera
-    -> Application wants to take a photo
-    -> OS asks whether the application can use the camera
+User triggers feature
+  -> Check current OS status
+       |-- Granted / Limited / Provisional -> Proceed (respect scope for limited)
+       |-- Denied                          -> Explain why -> Request permission
+       |-- Permanently denied              -> Show rationale dialog -> User confirms -> Open App Settings
+       |-- Restricted (OS/parental policy) -> Explain unavailability / offer fallback
 ```
 
-Another example:
+Rules that prevent rejections and churn:
 
-```text
-Location
-    -> Application wants the user's location
-    -> OS asks whether location access is allowed
-```
-
-The important point is:
-
-> Flutter does not bypass Android or iOS security controls.
-
-Flutter plugins ultimately communicate with native platform APIs, and those APIs remain subject to operating-system rules.
+- **Explain before prompting** when the need is not obvious from the tapped action.
+- **Handle denial gracefully** without blocking unrelated features or looping system dialogs.
+- **Never cache permission status as permanent truth.** Users revoke access in OS Settings — always re-check on action and on `AppLifecycleState.resumed` (see [Section 5.4](#54-re-checking-on-app-resume)).
+- **Request the minimum scope required.** Prefer system pickers over broad storage/gallery permissions.
 
 ---
 
-## 2.1 Permission Is Not the Same as Package Installation
-
-Installing:
-
-```yaml
-dependencies:
-  camera: ^latest
-```
-
-does not mean that the user has granted camera access.
-
-The application may need:
-
-```text
-Package
-+
-Native configuration
-+
-Runtime permission
-+
-Feature implementation
-```
-
----
-
-## 2.2 Three Things Developers Commonly Confuse
-
-### Manifest / Info.plist Declaration
-
-This tells the operating system what the application may need.
-
-### Runtime Permission
-
-This asks the user to grant access when the operating system requires it.
-
-### Capability / Entitlement
-
-Some iOS and Android features require additional platform configuration beyond a normal permission.
-
-For example:
-
-```text
-Camera
-    -> Permission
-
-Push Notifications
-    -> Permission + platform configuration
-
-Universal Links
-    -> Capability/configuration
-
-Background Location
-    -> Permission + background configuration + platform restrictions
-```
-
----
-
-# 3. How Flutter, Android, and iOS Work Together
-
-Flutter applications contain a shared Dart layer and platform-specific projects.
-
-Typical project structure:
-
-```text
-my_flutter_app/
-├── android/
-├── ios/
-├── lib/
-├── test/
-├── pubspec.yaml
-└── ...
-```
-
-The important native locations are:
-
-```text
-Android:
-android/app/src/main/AndroidManifest.xml
-
-iOS:
-ios/Runner/Info.plist
-```
-
-Some integrations also require:
-
-```text
-Android:
-Gradle configuration
-Kotlin/Java code
-services
-receivers
-intent filters
-resources
-
-iOS:
-Capabilities
-Entitlements
-AppDelegate configuration
-Pod configuration
-URL schemes
-Associated Domains
-Background Modes
-```
-
----
-
-## 3.1 The General Integration Model
-
-```text
-                    Flutter
-                       |
-             +---------+---------+
-             |                   |
-             v                   v
-          Android               iOS
-             |                   |
-      Manifest / Gradle      Info.plist /
-      Runtime Permission     Capabilities
-             |                   |
-             +---------+---------+
-                       |
-                       v
-                Native OS APIs
-                       |
-                       v
-               User Permission
-```
-
----
-
-# 4. Permission Lifecycle
-
-A robust permission flow should normally follow this lifecycle:
-
-```text
-1. User starts a feature
-        |
-        v
-2. Determine required permission
-        |
-        v
-3. Check current permission status
-        |
-        +---- Granted ------> Use feature
-        |
-        +---- Not granted
-                 |
-                 v
-          Request permission
-                 |
-        +--------+--------+
-        |                 |
-      Granted           Denied
-        |                 |
-        v                 v
-   Use feature       Explain/fallback
-                          |
-                          v
-                  Permanently denied?
-                     |           |
-                    No          Yes
-                     |           |
-                     v           v
-                  Retry       Open Settings
-```
-
----
-
-## 4.1 Do Not Request Everything at Startup
-
-Avoid this approach:
-
-```text
-Application starts
-
-Request camera
-Request microphone
-Request location
-Request contacts
-Request Bluetooth
-Request notifications
-Request photos
-```
-
-This creates a poor user experience and makes it difficult for users to understand why access is needed.
-
-Prefer:
-
-```text
-User taps "Scan QR Code"
-        |
-        v
-Request camera permission
-        |
-        v
-Open scanner
-```
-
-And:
-
-```text
-User taps "Use Current Location"
-        |
-        v
-Request location permission
-        |
-        v
-Read location
-```
-
----
-
-# 5. Before Adding a Flutter Package
-
-One of the most important habits in Flutter development is checking a package's native requirements before using it.
-
-## 5.1 Package Evaluation Checklist
-
-Before adding a package, ask:
-
-```text
-[ ] Does the package access hardware?
-[ ] Does it access personal or sensitive data?
-[ ] Does it run native Android code?
-[ ] Does it run native iOS code?
-[ ] Does Android require a manifest permission?
-[ ] Does iOS require an Info.plist usage description?
-[ ] Is runtime permission required?
-[ ] Are Android API-level differences involved?
-[ ] Are iOS capabilities required?
-[ ] Are background modes required?
-[ ] Are there Google Play restrictions?
-[ ] Are there App Store privacy requirements?
-[ ] Does the package require a minimum Android SDK?
-[ ] Does the package require a minimum iOS deployment target?
-```
-
----
-
-## 5.2 Read the Package Documentation
-
-Do not rely only on package installation instructions.
-
-Check:
-
-- Package documentation
-- Package changelog
-- Android setup
-- iOS setup
-- Permission requirements
-- Example project
-- Minimum platform versions
-- Known issues
-- Store-related requirements
-
-Native requirements can change between package versions.
-
----
-
-## 5.3 Never Copy Old Configuration Blindly
-
-A configuration found in an old tutorial may no longer be correct.
-
-For example:
-
-```text
-Android storage
-Bluetooth
-Notifications
-Photos/media
-Location
-```
-
-have all evolved across Android releases.
-
-Likewise, iOS permission and privacy requirements can change between releases.
-
-Always verify the requirements for:
-
-```text
-Flutter version
-Plugin version
-Android API level
-iOS deployment target
-Target SDK
-```
-
----
-
-# 6. Android Permission Configuration
-
-Android permissions are primarily declared in:
-
-```text
-android/app/src/main/AndroidManifest.xml
-```
-
-Example:
+## 3. Android Configuration
+
+Primary file: `android/app/src/main/AndroidManifest.xml`
+
+Always declare `<uses-permission>` directly under `<manifest>`, never inside `<application>`.
+
+### 3.1 Common Android Permissions & API-Level Matrix
+
+| Capability | Manifest Declaration | API-Level / Gotcha |
+|---|---|---|
+| Camera | `android.permission.CAMERA` | Add `<uses-feature android:name="android.hardware.camera" android:required="false"/>` so camera-less devices aren't filtered out on Google Play. |
+| Microphone | `android.permission.RECORD_AUDIO` | Pair with `FOREGROUND_SERVICE_MICROPHONE` on Android 14+ (API 34) if recording in background. |
+| Foreground location | `ACCESS_COARSE_LOCATION` + `ACCESS_FINE_LOCATION` | On **Android 12+ (API 31)**, declaring/requesting `FINE` requires `COARSE` as well. |
+| Background location | `ACCESS_BACKGROUND_LOCATION` | On **Android 11+ (API 30)**, request foreground location *first*, then background in a separate step. Requires Play Console declaration + prominent disclosure. |
+| Notifications | `android.permission.POST_NOTIFICATIONS` | Runtime permission starting **Android 13 (API 33)**. |
+| Exact alarms | `SCHEDULE_EXACT_ALARM` / `USE_EXACT_ALARM` | Android 12–14+. `USE_EXACT_ALARM` is restricted to alarm/calendar core apps on Google Play. |
+| Photos / Videos | `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` | **Android 13+ (API 33)**. Restricted on Google Play unless gallery/editor is core functionality — prefer Android Photo Picker. |
+| Partial media access | `READ_MEDIA_VISUAL_USER_SELECTED` | **Android 14+ (API 34)** for "Select photos and videos" mode. |
+| Audio files | `READ_MEDIA_AUDIO` | **Android 13+ (API 33)**. |
+| Legacy storage | `READ_EXTERNAL_STORAGE` (`maxSdkVersion="32"`), `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="28"` or `"29"`) | Only needed if supporting pre-Android 13 / scoped storage edge cases. |
+| Bluetooth (Android 12+) | `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE` | Add `android:usesPermissionFlags="neverForLocation"` on `BLUETOOTH_SCAN` if you don't derive location, avoiding Location justification on Play. |
+| Bluetooth (Android ≤11) | `BLUETOOTH`, `BLUETOOTH_ADMIN` (`maxSdkVersion="30"`) | Pair with `ACCESS_FINE_LOCATION` (`maxSdkVersion="30"`) for BLE scanning on API ≤30. |
+| Contacts | `READ_CONTACTS`, `WRITE_CONTACTS` | Declare only what you need (read-only apps must omit `WRITE_CONTACTS`). |
+| Calendar | `READ_CALENDAR`, `WRITE_CALENDAR` | Declare only what you need. |
+| Foreground services | `FOREGROUND_SERVICE` + typed permission (e.g. `FOREGROUND_SERVICE_LOCATION`, `FOREGROUND_SERVICE_CAMERA`) | Required starting **Android 14 (API 34)** for matching service types. |
+| Biometrics | `USE_BIOMETRIC` (usually merged by `local_auth`) | `MainActivity` **must** extend `FlutterFragmentActivity` instead of `FlutterActivity`. |
+| Internet | `android.permission.INTERNET` | Normal (install-time) permission; Flutter debug/profile templates include it, release template may not — add explicitly. |
+
+### 3.2 Example `AndroidManifest.xml` (Scoped Properly)
 
 ```xml
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <!-- Android 13+ Notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Android 12+ Bluetooth (without deriving location) -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- Android <= 11 Bluetooth fallback -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+
+    <!-- Strip unwanted permissions injected by transitive plugins -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_IMAGES"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_VIDEO"
+        tools:node="remove" />
+
+    <!-- Package visibility (Android 11+ / API 30) for intents like url_launcher -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <application
         android:label="My App"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
-
-        ...
-
+        <!-- ... -->
     </application>
-
 </manifest>
 ```
 
----
+### 3.3 Removing Transitive Plugin Permissions
 
-## 6.1 Where a Permission Should Be Declared
+Plugins often declare permissions you never asked for. During build, Gradle merges every plugin's manifest into yours.
 
-Permissions normally belong directly under the `<manifest>` element:
+1. Add `xmlns:tools="http://schemas.android.com/tools"` to `<manifest>`.
+2. Remove unwanted permissions with `tools:node="remove"` (shown above).
+3. Verify the **final compiled bundle**: run `flutter build appbundle`, then open the `.aab` in Android Studio (`Build > Analyze APK...`) and inspect `AndroidManifest.xml`.
 
-```xml
-<manifest ...>
-
-    <uses-permission android:name="..."/>
-
-    <application>
-        ...
-    </application>
-
-</manifest>
-```
-
-Do not place `<uses-permission>` inside `<application>`.
+> **Play Console trap:** Google Play checks **all active tracks** (Internal, Closed, Open Testing, Production). A single old non-compliant binary sitting on an Internal Testing track will keep blocking production updates until replaced or halted.
 
 ---
 
-## 6.2 Common Android Permissions
+## 4. iOS Configuration
 
-| Capability | Typical Android Permission |
-|---|---|
-| Camera | `android.permission.CAMERA` |
-| Microphone | `android.permission.RECORD_AUDIO` |
-| Fine location | `android.permission.ACCESS_FINE_LOCATION` |
-| Coarse location | `android.permission.ACCESS_COARSE_LOCATION` |
-| Background location | `android.permission.ACCESS_BACKGROUND_LOCATION` |
-| Notifications | `android.permission.POST_NOTIFICATIONS` |
-| Read contacts | `android.permission.READ_CONTACTS` |
-| Write contacts | `android.permission.WRITE_CONTACTS` |
-| Read calendar | `android.permission.READ_CALENDAR` |
-| Write calendar | `android.permission.WRITE_CALENDAR` |
-| Modern image media | `android.permission.READ_MEDIA_IMAGES` |
-| Modern video media | `android.permission.READ_MEDIA_VIDEO` |
-| Bluetooth scan | `android.permission.BLUETOOTH_SCAN` |
-| Bluetooth connect | `android.permission.BLUETOOTH_CONNECT` |
-| Bluetooth advertise | `android.permission.BLUETOOTH_ADVERTISE` |
-| Internet | `android.permission.INTERNET` |
+Primary file: `ios/Runner/Info.plist`
 
-The exact requirement depends on the feature, Android version, target SDK, and package.
+Every sensitive API requires a clear, truthful, feature-specific usage description. Missing keys crash the app at runtime; vague descriptions (e.g., `"Camera permission."`) trigger App Store rejections.
 
----
+### 4.1 Common iOS `Info.plist` Usage Descriptions
 
-# 7. iOS Permission Configuration
-
-iOS commonly uses `Info.plist` to provide human-readable reasons for sensitive access.
-
-File:
-
-```text
-ios/Runner/Info.plist
-```
+| Capability | `Info.plist` Key | Notes |
+|---|---|---|
+| Camera | `NSCameraUsageDescription` | Required for camera & QR/barcode scanning. |
+| Microphone | `NSMicrophoneUsageDescription` | Also required when recording video with audio. |
+| Photos (read/pick) | `NSPhotoLibraryUsageDescription` | Supports `limited` selection status. |
+| Photos (save only) | `NSPhotoLibraryAddUsageDescription` | Use instead of full library access when only saving images/videos. |
+| Location (foreground) | `NSLocationWhenInUseUsageDescription` | Standard foreground location. |
+| Location (always) | `NSLocationAlwaysAndWhenInUseUsageDescription` | Also configure `UIBackgroundModes` -> `location`. Request When-In-Use first. |
+| Bluetooth | `NSBluetoothAlwaysUsageDescription` | Required on iOS 13+. |
+| Contacts | `NSContactsUsageDescription` | iOS 18+ supports **limited** contacts selection. |
+| Calendar (iOS 17+) | `NSCalendarsFullAccessUsageDescription` / `NSCalendarsWriteOnlyUsageDescription` | `NSCalendarsUsageDescription` is **deprecated on iOS 17+** — keep it only if supporting iOS 16 and earlier. |
+| Reminders (iOS 17+) | `NSRemindersFullAccessUsageDescription` | Replaces deprecated `NSRemindersUsageDescription` on iOS 17+. |
+| Face ID | `NSFaceIDUsageDescription` | Required for `local_auth` Face ID. |
+| Speech recognition | `NSSpeechRecognitionUsageDescription` | Pair with `NSMicrophoneUsageDescription`. |
+| App Tracking (ATT) | `NSUserTrackingUsageDescription` | Must prompt before tracking; review App Store privacy labels. |
+| Local network | `NSLocalNetworkUsageDescription` | Required on iOS 14+ for Bonjour, LAN discovery, IoT, casting. |
 
 Example:
 
 ```xml
 <key>NSCameraUsageDescription</key>
-<string>This app uses the camera to scan QR codes.</string>
-```
-
-The text should describe the real purpose of the access.
-
----
-
-## 7.1 Why iOS Usage Descriptions Matter
-
-iOS expects applications to explain why sensitive access is required.
-
-Bad:
-
-```xml
-<string>Camera permission.</string>
-```
-
-Better:
-
-```xml
 <string>This app uses the camera to scan QR codes and capture profile photos.</string>
+<key>NSPhotoLibraryAddUsageDescription</key>
+<string>This app saves downloaded receipts to your photo library.</string>
 ```
 
-The description should be:
+### 4.2 `ios/Podfile` Macros for `permission_handler` (CocoaPods)
 
-- Clear
-- Specific
-- Truthful
-- Relevant to the feature
+This is the **#1 reason `permission_handler` silently fails on iOS**.
+
+- **Using CocoaPods:** You **must** enable only the permissions you use in `ios/Podfile` via `GCC_PREPROCESSOR_DEFINITIONS`. Otherwise calls return `denied`/`permanentlyDenied` — or enabling unused macros triggers App Store rejection `ITMS-90683` when matching `Info.plist` keys are absent.
+- **Using Swift Package Manager (SPM):** You do **not** need these Podfile macros; SPM resolves included permissions from `Info.plist`.
+
+```ruby
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    flutter_additional_ios_build_settings(target)
+    target.build_configurations.each do |config|
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= [
+        '$(inherited)',
+        # Enable ONLY what your app declares in Info.plist:
+        'PERMISSION_CAMERA=1',
+        # 'PERMISSION_MICROPHONE=1',
+        # 'PERMISSION_PHOTOS=1',
+        # 'PERMISSION_PHOTOS_ADD_ONLY=1',
+        # 'PERMISSION_LOCATION=1',
+        # 'PERMISSION_NOTIFICATIONS=1',
+        # 'PERMISSION_BLUETOOTH=1',
+        # 'PERMISSION_CONTACTS=1',
+        # 'PERMISSION_EVENTS=1',             # Write-only / legacy calendar
+        # 'PERMISSION_EVENTS_FULL_ACCESS=1', # iOS 17+ full calendar access
+        # 'PERMISSION_REMINDERS=1',
+        # 'PERMISSION_SPEECH_RECOGNIZER=1',
+        # 'PERMISSION_MEDIA_LIBRARY=1',
+        # 'PERMISSION_SENSORS=1',
+        # 'PERMISSION_APP_TRACKING_TRANSPARENCY=1',
+        # 'PERMISSION_CRITICAL_ALERTS=1',
+      ]
+    end
+  end
+end
+```
+
+After editing `Podfile`, run a full native rebuild (hot restart won't apply it):
+
+```bash
+flutter clean && flutter pub get && cd ios && pod install && cd .. && flutter run
+```
+
+### 4.3 `UIBackgroundModes` & `PrivacyInfo.xcprivacy`
+
+- **`UIBackgroundModes`** (in `Info.plist` / Xcode Signing & Capabilities): declare only exact required modes, e.g., `remote-notification`, `fetch`, `location`, `audio`, `bluetooth-central`.
+- **`PrivacyInfo.xcprivacy` (Apple Privacy Manifest):** Mandatory for App Store submission (since May 2024) for apps and third-party SDKs using Required Reason APIs (e.g., `UserDefaults`, file timestamps, disk space, system boot time). Check that your plugins ship updated manifests and add an app-level `ios/Runner/PrivacyInfo.xcprivacy` if your own code uses those APIs.
 
 ---
 
-## 7.2 Common iOS Usage Description Keys
+## 5. Runtime Handling in Flutter
 
-| Capability | Typical `Info.plist` Key |
-|---|---|
-| Camera | `NSCameraUsageDescription` |
-| Microphone | `NSMicrophoneUsageDescription` |
-| Photos | `NSPhotoLibraryUsageDescription` |
-| Add photos | `NSPhotoLibraryAddUsageDescription` |
-| Location while in use | `NSLocationWhenInUseUsageDescription` |
-| Location always | `NSLocationAlwaysAndWhenInUseUsageDescription` |
-| Bluetooth | `NSBluetoothAlwaysUsageDescription` |
-| Contacts | `NSContactsUsageDescription` |
-| Calendar | `NSCalendarsUsageDescription` |
-| Face ID | `NSFaceIDUsageDescription` |
-| Speech recognition | `NSSpeechRecognitionUsageDescription` |
-| Tracking | `NSUserTrackingUsageDescription` |
-
-Only add keys that correspond to actual application behavior and the requirements of the package/feature.
-
----
-
-# 8. Runtime Permission Handling in Flutter
-
-Native configuration and runtime permission are separate concerns.
-
-A common Flutter solution is:
+Add `permission_handler` with a real version constraint (never `^latest`, which is invalid pub syntax):
 
 ```yaml
 dependencies:
-  permission_handler: ^latest
+  permission_handler: ^13.1.0
 ```
 
-Always use the package version appropriate for the project and verify its current platform setup.
+### 5.1 Result Model (`lib/core/permissions/permission_result.dart`)
 
----
+Do not collapse statuses into `bool` — callers need to distinguish `limited`, `provisional`, `denied`, `permanentlyDenied`, and `restricted`.
 
-## 8.1 Requesting Camera Permission
+```dart
+enum AppPermissionResult {
+  granted,
+  limited,
+  provisional,
+  denied,
+  permanentlyDenied,
+  restricted;
 
-Example:
+  /// True when the feature can proceed (possibly with reduced scope).
+  bool get canProceed =>
+      this == granted || this == limited || this == provisional;
+}
+```
+
+### 5.2 Centralized Service (`lib/core/permissions/permission_service.dart`)
+
+Keep OS navigation (`openAppSettings()`) **out** of the service so the UI layer owns the rationale dialog before sending users to Settings.
 
 ```dart
 import 'package:permission_handler/permission_handler.dart';
 
-Future<bool> requestCameraPermission() async {
-    final status = await Permission.camera.request();
-    return status.isGranted;
-}
-```
-
-Usage:
-
-```dart
-final allowed = await requestCameraPermission();
-
-if (allowed) {
-    // Start camera feature
-}
-```
-
----
-
-## 8.2 Checking Permission Before Requesting
-
-```dart
-final status = await Permission.camera.status;
-
-if (status.isGranted) {
-    // Use camera
-} else {
-    final result = await Permission.camera.request();
-
-    if (result.isGranted) {
-        // Use camera
-    }
-}
-```
-
----
-
-## 8.3 Handling Permanent Denial
-
-```dart
-final status = await Permission.camera.request();
-
-if (status.isGranted) {
-    // Continue
-} else if (status.isPermanentlyDenied) {
-    await openAppSettings();
-}
-```
-
-The exact available statuses depend on the permission and platform.
-
----
-
-## 8.4 A Reusable Permission Service
-
-For medium and large applications, centralize common permission operations.
-
-Example:
-
-```dart
-import 'package:permission_handler/permission_handler.dart';
+import 'permission_result.dart';
 
 class PermissionService {
-    Future<bool> requestCamera() async {
-        final status = await Permission.camera.request();
-        return status.isGranted;
+  bool _isRequesting = false;
+
+  Future<AppPermissionResult> check(Permission permission) async {
+    final status = await permission.status;
+    return _map(status);
+  }
+
+  Future<AppPermissionResult> request(Permission permission) async {
+    // Guard against ERROR_ALREADY_REQUESTING_PERMISSIONS on concurrent taps.
+    if (_isRequesting) return check(permission);
+
+    final current = await permission.status;
+    if (current.isGranted || current.isLimited || current.isProvisional) {
+      return _map(current);
+    }
+    if (current.isRestricted) {
+      return AppPermissionResult.restricted;
     }
 
-    Future<bool> requestMicrophone() async {
-        final status = await Permission.microphone.request();
-        return status.isGranted;
+    _isRequesting = true;
+    try {
+      final result = await permission.request();
+      return _map(result);
+    } finally {
+      _isRequesting = false;
     }
+  }
 
-    Future<bool> requestLocation() async {
-        final status = await Permission.location.request();
-        return status.isGranted;
-    }
+  Future<bool> openSettings() => openAppSettings();
 
-    Future<bool> requestNotification() async {
-        final status = await Permission.notification.request();
-        return status.isGranted;
+  AppPermissionResult _map(PermissionStatus status) {
+    if (status.isGranted) return AppPermissionResult.granted;
+    if (status.isLimited) return AppPermissionResult.limited;
+    if (status.isProvisional) return AppPermissionResult.provisional;
+    if (status.isPermanentlyDenied) {
+      return AppPermissionResult.permanentlyDenied;
     }
+    if (status.isRestricted) return AppPermissionResult.restricted;
+    return AppPermissionResult.denied;
+  }
 }
 ```
 
-This prevents permission code from being duplicated throughout the application.
+> **Android `isPermanentlyDenied` caveat:** `shouldShowRequestPermissionRationale()` returns `false` both *before the first request* and *after permanent denial*. Do not rely on `status.isPermanentlyDenied` alone before calling `.request()` on Android — inspect the result returned by `.request()` instead.
 
----
+> **Location caveat:** Avoid generic `Permission.location` when you know your scope. Explicitly request `Permission.locationWhenInUse` first, and only request `Permission.locationAlways` as a separate step when background access is genuinely required.
 
-# 9. Feature-by-Feature Permission Guide
-
-## 9.1 Camera
-
-### Common use cases
-
-- Taking profile photos
-- Document capture
-- QR scanning
-- Barcode scanning
-- Video recording
-
-### Common Flutter packages
-
-```text
-camera
-image_picker
-mobile_scanner
-```
-
-### Android
-
-Typical permission:
-
-```xml
-<uses-permission android:name="android.permission.CAMERA"/>
-```
-
-### iOS
-
-Typical configuration:
-
-```xml
-<key>NSCameraUsageDescription</key>
-<string>This app uses the camera to scan QR codes and capture photos.</string>
-```
-
-### Runtime
-
-Camera access should be requested when the user starts a camera-dependent feature.
-
-### Testing
-
-Test:
-
-```text
-[ ] First launch
-[ ] Allow
-[ ] Deny
-[ ] Permanently denied
-[ ] Camera unavailable
-[ ] Permission changed in Settings
-```
-
----
-
-## 9.2 Photos and Gallery
-
-### Common use cases
-
-- Profile photo selection
-- Document upload
-- Image attachment
-- Video selection
-
-### Important consideration
-
-Android photo/media access differs by Android version.
-
-Modern Android versions use more granular media access than older versions.
-
-Do not automatically add broad storage permissions.
-
-### iOS
-
-Common usage description:
-
-```xml
-<key>NSPhotoLibraryUsageDescription</key>
-<string>This app uses your photo library so you can select images to upload.</string>
-```
-
-If saving images to the photo library is required:
-
-```xml
-<key>NSPhotoLibraryAddUsageDescription</key>
-<string>This app needs access to save images to your photo library.</string>
-```
-
-### Best practice
-
-If the platform or picker provides a system document/photo picker that does not require broad library access, prefer it where appropriate.
-
----
-
-## 9.3 File Picker
-
-File selection is different from broad storage access.
-
-A document picker may allow the user to explicitly choose a file without giving the application unrestricted access to device storage.
-
-This is generally preferable to requesting broad storage permissions when they are unnecessary.
-
-Typical Flutter package:
-
-```text
-file_picker
-```
-
-Before adding storage permissions, verify whether the package and Android/iOS version actually require them.
-
----
-
-## 9.4 Location
-
-### Common use cases
-
-- Maps
-- Nearby services
-- Delivery tracking
-- Attendance
-- Geofencing
-- Navigation
-
-### Android
-
-Typical permissions:
-
-```xml
-<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
-<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
-```
-
-Background location requires additional configuration and should only be requested when genuinely necessary.
-
-### iOS
-
-Typical foreground configuration:
-
-```xml
-<key>NSLocationWhenInUseUsageDescription</key>
-<string>This app uses your location to provide location-based services.</string>
-```
-
-### Best practice
-
-If the application only needs location while the user is actively using a feature, do not request background location.
-
----
-
-## 9.5 Notifications
-
-### Common use cases
-
-- Push notifications
-- Chat messages
-- Order updates
-- Reminders
-- System alerts
-
-### Android
-
-Modern Android versions require notification permission handling for applications targeting the relevant API levels.
-
-Typical declaration:
-
-```xml
-<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-```
-
-### iOS
-
-Notification authorization must be requested through the notification API or the notification package being used.
-
-Example with Firebase Messaging:
+### 5.3 Feature-Layer Usage (with Confirmation Before Settings)
 
 ```dart
-await FirebaseMessaging.instance.requestPermission(
-    alert: true,
-    badge: true,
-    sound: true,
-);
+Future<void> onScanQrTapped(
+  BuildContext context,
+  PermissionService permissions,
+) async {
+  final result = await permissions.request(Permission.camera);
+
+  if (result.canProceed) {
+    // Open QR scanner
+    return;
+  }
+
+  if (!context.mounted) return;
+
+  if (result == AppPermissionResult.permanentlyDenied) {
+    final goToSettings = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Camera access needed'),
+        content: const Text(
+          'Enable camera access in Settings to scan QR codes.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Open Settings'),
+          ),
+        ],
+      ),
+    );
+    if (goToSettings == true) {
+      await permissions.openSettings();
+    }
+  } else {
+    // Show non-blocking explanation for denied / restricted
+  }
+}
 ```
 
-### Important
-
-Push notification setup is more than permission.
-
-It may also involve:
-
-```text
-Firebase configuration
-Android configuration
-APNs configuration
-Notification capabilities
-Device tokens
-Foreground handling
-Background handling
-Server-side notification delivery
-```
-
----
-
-## 9.6 Microphone
-
-### Common use cases
-
-- Voice messages
-- Audio recording
-- Video recording with audio
-- Voice calls
-- Speech recognition
-
-### Android
-
-```xml
-<uses-permission android:name="android.permission.RECORD_AUDIO"/>
-```
-
-### iOS
-
-```xml
-<key>NSMicrophoneUsageDescription</key>
-<string>This app uses the microphone to record audio.</string>
-```
-
-Request microphone access only when the user starts an audio-related feature.
-
----
-
-## 9.7 Bluetooth
-
-Bluetooth requirements depend heavily on Android/iOS versions and the type of Bluetooth operation.
-
-Modern Android may require:
-
-```xml
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN"/>
-<uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
-<uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
-```
-
-iOS may require a Bluetooth usage description such as:
-
-```xml
-<key>NSBluetoothAlwaysUsageDescription</key>
-<string>This app uses Bluetooth to communicate with nearby devices.</string>
-```
-
-Do not copy all Bluetooth permissions into every project.
-
-Determine whether the application:
-
-```text
-Scans
-Connects
-Advertises
-Communicates with peripherals
-Runs in background
-```
-
-and configure only what is required.
-
----
-
-## 9.8 Contacts
-
-### Android
-
-```xml
-<uses-permission android:name="android.permission.READ_CONTACTS"/>
-```
-
-For writing contacts:
-
-```xml
-<uses-permission android:name="android.permission.WRITE_CONTACTS"/>
-```
-
-### iOS
-
-```xml
-<key>NSContactsUsageDescription</key>
-<string>This app uses your contacts so you can select people from your address book.</string>
-```
-
-If the feature is read-only, do not request write access.
-
----
-
-## 9.9 Calendar
-
-### Android
-
-```xml
-<uses-permission android:name="android.permission.READ_CALENDAR"/>
-<uses-permission android:name="android.permission.WRITE_CALENDAR"/>
-```
-
-### iOS
-
-Use the appropriate calendar usage description required by the iOS SDK/API being used.
-
-Only request read/write access when the application actually needs it.
-
----
-
-## 9.10 Biometrics
-
-Common package:
-
-```text
-local_auth
-```
-
-Use cases:
-
-- Fingerprint authentication
-- Face authentication
-- Device biometric authentication
-
-iOS may require:
-
-```xml
-<key>NSFaceIDUsageDescription</key>
-<string>This app uses Face ID to securely authenticate you.</string>
-```
-
-The application should still have a fallback authentication method when appropriate.
-
-Example:
-
-```text
-Biometric authentication
-        |
-        +-- Success --> Continue
-        |
-        +-- Failed --> Retry / fallback
-        |
-        +-- Unavailable --> Password / PIN / other authentication
-```
-
----
-
-## 9.11 QR and Barcode Scanning
-
-QR scanning normally requires camera access.
-
-Typical package:
-
-```text
-mobile_scanner
-```
-
-Configuration generally follows the camera requirements:
-
-```text
-Android
-    -> CAMERA permission
-
-iOS
-    -> NSCameraUsageDescription
-```
-
-Do not request camera access at application startup if scanning is only available on a specific screen.
-
----
-
-## 9.12 Maps
-
-Map display and location access are separate concepts.
-
-For example:
-
-```text
-Showing a map
-    !=
-Reading the user's location
-```
-
-An application may display a map without requesting location permission.
-
-If the application includes:
-
-```text
-"Show my location"
-```
-
-then location access may be required.
-
-Maps may also require:
-
-```text
-API keys
-Platform configuration
-Billing configuration
-Bundle/application identifiers
-```
-
-These are configuration requirements, not necessarily runtime permissions.
-
----
-
-## 9.13 Firebase
-
-Firebase services have different platform requirements.
-
-Examples:
-
-```text
-Firebase Messaging
-Firebase Analytics
-Firebase Crashlytics
-Firebase Authentication
-Firebase Storage
-```
-
-Do not assume that installing the Firebase base package means every Firebase service is configured.
-
-For Firebase Messaging, for example, setup may involve:
-
-```text
-Android Firebase configuration
-iOS Firebase configuration
-APNs
-Notification permission
-Foreground/background handling
-Server configuration
-```
-
----
-
-## 9.14 Deep Links and Universal Links
-
-Deep linking usually involves native configuration rather than a traditional runtime permission.
-
-Android may use:
-
-```text
-Intent filters
-App links
-```
-
-iOS may use:
-
-```text
-URL schemes
-Associated Domains
-Universal Links
-Entitlements
-```
-
-Example flow:
-
-```text
-https://example.com/referral/123
-             |
-             v
-       Operating System
-             |
-             v
-       Flutter Application
-             |
-             v
-            Router
-             |
-             v
-       Referral Details
-```
-
----
-
-## 9.15 Background Services
-
-Background functionality is platform-controlled and significantly more restricted than normal foreground execution.
-
-Examples:
-
-```text
-Background location
-Background audio
-Background Bluetooth
-Background fetch
-Background processing
-```
-
-Do not assume that:
+### 5.4 Re-checking on App Resume
 
 ```dart
-Timer.periodic(...)
+class _CameraFeatureState extends State<CameraFeature>
+    with WidgetsBindingObserver {
+  final _permissions = PermissionService();
+  AppPermissionResult _status = AppPermissionResult.denied;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshPermission();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshPermission();
+    }
+  }
+
+  Future<void> _refreshPermission() async {
+    final status = await _permissions.check(Permission.camera);
+    if (mounted) setState(() => _status = status);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Render scanner if _status.canProceed, otherwise show fallback UI.
+    return const SizedBox.shrink();
+  }
+}
 ```
-
-will continue indefinitely after the application is suspended or terminated.
-
-Background functionality should use the supported mechanisms for the target platform and the actual business requirement.
 
 ---
 
-# 10. Common Flutter Packages
+## 6. Feature-by-Feature Reference
 
-The following table is a starting point, not a substitute for package documentation.
+- **Camera / QR (`camera`, `mobile_scanner`, `image_picker`):** Android `CAMERA` + optional `uses-feature required="false"`; iOS `NSCameraUsageDescription`. Request when scanner/camera opens, not on startup.
+- **Photos / Gallery (`image_picker`, `photo_manager`):** Prefer Android Photo Picker (no runtime permission) over `READ_MEDIA_IMAGES`/`VIDEO`. Use `READ_MEDIA_VISUAL_USER_SELECTED` only if your app is an approved gallery/editor supporting partial access. On iOS, handle `AppPermissionResult.limited`; use `NSPhotoLibraryAddUsageDescription` when save-only.
+- **File Picking (`file_picker`):** Uses system document pickers (SAF on Android, `UIDocumentPickerViewController` on iOS) — typically needs **no** broad storage permission.
+- **Location (`geolocator`):** Android `ACCESS_COARSE_LOCATION` + `ACCESS_FINE_LOCATION` (and separate `ACCESS_BACKGROUND_LOCATION` only if required); iOS `NSLocationWhenInUseUsageDescription` (+ `AlwaysAndWhenInUse` + `UIBackgroundModes` for background). Displaying a map does *not* require location permission.
+- **Notifications (`firebase_messaging`, `flutter_local_notifications`):** Android 13+ requires `POST_NOTIFICATIONS`. iOS requires `UNUserNotificationCenter` / `FirebaseMessaging.instance.requestPermission(...)` plus Push Notifications capability, APNs key/cert, and `remote-notification` background mode if using silent/data pushes. Local scheduled notifications on Android may need `SCHEDULE_EXACT_ALARM` + core library desugaring.
+- **Microphone (`record`, `speech_to_text`):** Android `RECORD_AUDIO`; iOS `NSMicrophoneUsageDescription` (plus `NSSpeechRecognitionUsageDescription` for speech).
+- **Bluetooth (`flutter_blue_plus`):** Split Android 12+ (`BLUETOOTH_SCAN` with `neverForLocation` if applicable, `BLUETOOTH_CONNECT`) and legacy Android ≤11 (`maxSdkVersion="30"` + `ACCESS_FINE_LOCATION`). iOS `NSBluetoothAlwaysUsageDescription`.
+- **Biometrics (`local_auth`):** Android requires `FlutterFragmentActivity` in `MainActivity.kt`; iOS requires `NSFaceIDUsageDescription`. Always provide PIN/password fallback.
+- **Contacts (`flutter_contacts`):** Android `READ_CONTACTS` / `WRITE_CONTACTS`; iOS `NSContactsUsageDescription`. Handle `limited` on iOS 18+.
+- **Calendar (`device_calendar`):** Android `READ_CALENDAR` / `WRITE_CALENDAR`; iOS 17+ `NSCalendarsFullAccessUsageDescription` or `NSCalendarsWriteOnlyUsageDescription`.
+- **Background work:** `Timer.periodic` stops when the OS suspends/kills the app. Use platform mechanisms (`WorkManager`, `BGTaskScheduler`, typed Android 14+ foreground services).
+- **Deep Links / App Links / Universal Links:** Configuration, not runtime permissions — requires Android `<intent-filter>` + `assetlinks.json` and iOS Associated Domains entitlement + `apple-app-site-association`.
 
-| Package / Feature | Native Capability | Typical Android Requirement | Typical iOS Requirement |
+---
+
+## 7. Common Flutter Packages
+
+| Package | Android Requirement | iOS Requirement | Common Gotcha |
 |---|---|---|---|
-| `camera` | Camera | Camera permission | Camera usage description |
-| `image_picker` | Photos / Camera | Version/use-case dependent | Photos / Camera usage description as applicable |
-| `mobile_scanner` | Camera | Camera permission | Camera usage description |
-| `geolocator` | Location | Location permission | Location usage description |
-| `permission_handler` | Permission APIs | Depends on requested permission | Depends on requested permission |
-| `local_auth` | Biometrics | Biometric/device auth | Biometric/Face ID configuration |
-| `firebase_messaging` | Push notifications | Notification permission on applicable Android versions | Notification authorization + APNs setup |
-| `flutter_local_notifications` | Local notifications | Notification configuration | Notification configuration |
-| `file_picker` | File/document selection | Usually picker/API dependent | System picker/API dependent |
-| Bluetooth packages | Bluetooth | API-level dependent permissions | Bluetooth configuration |
-| Audio recorder packages | Microphone | Microphone permission | Microphone usage description |
-| Speech recognition packages | Speech/microphone | Package/API dependent | Speech + microphone configuration |
-| Contacts packages | Contacts | Contacts permission | Contacts usage description |
-
-**Always check the documentation for the exact package version.**
+| `permission_handler` | Manifest entries matching requested permissions | `Info.plist` keys + `Podfile` macros (CocoaPods only) | Concurrent `.request()` throws `PlatformException` |
+| `camera` / `mobile_scanner` | `CAMERA` (+ `uses-feature required="false"`) | `NSCameraUsageDescription` | Test camera-unavailable & permission-revoked states |
+| `image_picker` | System Photo Picker (no media perm needed) | `NSCameraUsageDescription`, `NSPhotoLibraryUsageDescription` (as used) | Older versions/plugins may pull in `READ_MEDIA_*` |
+| `geolocator` | `COARSE` + `FINE` (+ `BACKGROUND` separately) | `WhenInUse` (+ `AlwaysAndWhenInUse` + background mode) | Play rejects unjustified background location |
+| `local_auth` | `USE_BIOMETRIC` + `FlutterFragmentActivity` | `NSFaceIDUsageDescription` | Crashes if `MainActivity` extends `FlutterActivity` |
+| `firebase_messaging` | `POST_NOTIFICATIONS` (API 33+) + Firebase setup | Push capability + APNs + `remote-notification` | Simulator cannot reliably test real APNs delivery |
+| `flutter_local_notifications` | `POST_NOTIFICATIONS` (API 33+) + optional exact alarm | Notification auth prompt | Needs core library desugaring in Gradle |
+| `file_picker` | System picker (no broad storage perm) | System picker | Don't add legacy `READ_EXTERNAL_STORAGE` blindly |
 
 ---
 
-# 11. Permission UX Guidelines
+## 8. Debugging & Release Gotchas
 
-Permissions are not only a technical problem. They are also a user-experience problem.
-
-## 11.1 Explain Before Asking
-
-Instead of immediately triggering a system dialog, explain the purpose when useful.
-
-Example:
-
-```text
-Camera Access
-
-We need access to your camera to scan the QR code.
-
-[Continue]
-```
-
-Then request the system permission.
+| Symptom | Most Likely Cause & Fix |
+|---|---|
+| `permission_handler` always returns `denied` on iOS | Missing `GCC_PREPROCESSOR_DEFINITIONS` in `ios/Podfile` (CocoaPods) or missing `Info.plist` key. Run `flutter clean && pod install`. |
+| App Store upload fails with `ITMS-90683` | Unused `PERMISSION_*=1` macro or SDK references a protected API without the matching `Info.plist` usage description. |
+| Google Play rejects for `READ_MEDIA_IMAGES` / `VIDEO` | Transitive plugin injected them, or an old build remains on a testing track. Strip with `tools:node="remove"` and update **all** tracks. |
+| App disappears from tablets on Google Play | `CAMERA` implicitly added `<uses-feature android:required="true"/>`. Set `android:required="false"`. |
+| `local_auth` fails or crashes on Android | `MainActivity` extends `FlutterActivity` instead of `FlutterFragmentActivity`. |
+| Works in Debug, breaks in Release | Missing `INTERNET` in release manifest, R8/ProGuard stripping reflection classes, `minSdk` conflict, or missing release signing / Firebase SHA-1/SHA-256. |
+| Permission dialog never appears | Already granted, permanently denied, missing native declaration, or `POST_NOTIFICATIONS` not yet triggered on API 33+. |
+| `ERROR_ALREADY_REQUESTING_PERMISSIONS` | Multiple `.request()` calls fired concurrently — serialize with an in-flight flag (see [Section 5.2](#52-centralized-service-libcorepermissionspermission_servicedart)). |
 
 ---
 
-## 11.2 Ask in Context
+## 9. Security, Privacy & Store Compliance
 
-Good:
+Every permission must pass three checks: **Technical** (actually needed?), **Privacy** (accurately disclosed & minimal data retained?), and **Store Policy** (permitted & declared?).
 
-```text
-User opens QR Scanner
-        |
-        v
-Explain camera requirement
-        |
-        v
-Request camera permission
-```
-
-Bad:
-
-```text
-Application launches
-        |
-        v
-Request camera permission
-```
+- **Google Play:** Audit merged AAB manifest, complete Data Safety form accurately, submit declarations for restricted permissions (`ACCESS_BACKGROUND_LOCATION`, `READ_MEDIA_*`, SMS/Call Log, exact alarms, Health Connect), and replace/halt non-compliant builds across **all** testing tracks.
+- **Apple App Store:** Supply specific `Info.plist` descriptions matching actual app behavior, include/update `PrivacyInfo.xcprivacy`, justify background modes, declare App Privacy nutrition labels, and follow ATT rules if tracking.
 
 ---
 
-## 11.3 Handle Denial Gracefully
+## 10. Testing Checklist
 
-If the user denies permission:
+Test on **physical devices** (simulators/emulators miss real biometric, camera, Bluetooth, and APNs behavior):
 
-```text
-Do not crash.
-Do not repeatedly show the same dialog.
-Do not block unrelated features.
-```
-
-Instead provide:
-
-```text
-Explanation
-Alternative action
-Retry option
-Settings option when appropriate
-```
+- [ ] First prompt -> Allow -> complete full end-to-end feature (not just dialog)
+- [ ] First prompt -> Deny -> non-blocking fallback shown
+- [ ] Permanent denial -> rationale dialog -> Open Settings -> enable -> return -> works immediately (`AppLifecycleState.resumed`)
+- [ ] Revoke permission in Settings while app is backgrounded -> return -> graceful fallback (no crash)
+- [ ] iOS `limited` photo/contact selection (and Android 14+ partial media access if applicable)
+- [ ] Fresh install **and** upgrade from previous app version
+- [ ] Representative OS versions (e.g., Android 11/12/13/14+, iOS 16/17/18+)
+- [ ] **Release** build / `.aab` manifest inspection (`Analyze APK...`)
 
 ---
 
-## 11.4 Never Manipulate the User
-
-Avoid misleading messages such as:
-
-```text
-"Allow camera or the application will not work."
-```
-
-when the camera is only used by an optional feature.
-
-Be truthful about whether the feature is required.
-
----
-
-# 12. Security and Privacy
-
-Permissions grant access to sensitive device capabilities and user information.
-
-## 12.1 Request Minimum Access
-
-Follow the principle:
-
-> Request the minimum access required to perform the feature.
-
-For example:
-
-```text
-Need to select one document
-    -> Use a document picker
-
-Need to scan a QR code
-    -> Camera
-
-Need current location while using a screen
-    -> Foreground location
-```
-
-Do not request unrelated permissions.
-
----
-
-## 12.2 Do Not Store Permission Status as Permanent Truth
-
-Avoid:
-
-```dart
-bool cameraAllowed = true;
-```
-
-as the application's permanent source of truth.
-
-The user can change permissions outside the application.
-
-Correct approach:
-
-```text
-Application resumes
-       |
-       v
-Check current OS permission state
-       |
-       v
-Update application behavior
-```
-
----
-
-## 12.3 Minimize Sensitive Data
-
-Permission is not a license to collect everything.
-
-If location is needed:
-
-```text
-Collect only the location data required.
-```
-
-If contacts are needed:
-
-```text
-Access only when necessary.
-```
-
-If photos are needed:
-
-```text
-Avoid retaining unnecessary copies.
-```
-
----
-
-## 12.4 Do Not Add Fake Permission Reasons
-
-A usage description must match actual behavior.
-
-Do not write:
-
-```text
-"This app uses your location to improve your experience."
-```
-
-if the application actually uses location for attendance or delivery tracking.
-
-Specific descriptions are better.
-
----
-
-# 13. Testing Permissions
-
-Permission behavior must be tested on real devices whenever possible.
-
-## 13.1 Basic Test Matrix
-
-For each permission, test:
-
-```text
-[ ] First request
-[ ] Allow
-[ ] Deny
-[ ] Request again after denial
-[ ] Permanently denied / restricted state where applicable
-[ ] Open Settings
-[ ] Enable permission from Settings
-[ ] Disable permission from Settings
-[ ] Return to application
-[ ] Application resumes correctly
-```
-
----
-
-## 13.2 Android Testing
-
-Test on representative Android versions supported by the application.
-
-Pay particular attention to API-level changes affecting:
-
-```text
-Notifications
-Storage/media
-Bluetooth
-Location
-Background behavior
-```
-
-Also test:
-
-```text
-Debug build
-Release build
-Fresh installation
-Upgrade from an older version
-```
-
----
-
-## 13.3 iOS Testing
-
-Test:
-
-```text
-Allow
-Don't Allow
-Limited access where applicable
-Settings changes
-Application resume
-Fresh installation
-Application upgrade
-```
-
-Some permission states are difficult or impossible to reproduce exactly in a simulator, so use physical devices for important validation.
-
----
-
-## 13.4 Test the Feature, Not Just the Dialog
-
-A permission test is not complete simply because the dialog appeared.
-
-Example:
-
-```text
-Camera permission granted
-        |
-        v
-Camera opens
-        |
-        v
-Image captured
-        |
-        v
-Image processed
-        |
-        v
-Image uploaded
-```
-
-Every stage should be verified.
-
----
-
-# 14. Troubleshooting
-
-## 14.1 Camera Works on Android but Fails on iOS
-
-Check:
-
-```text
-ios/Runner/Info.plist
-```
-
-Confirm that the camera usage description exists and that the package's iOS setup has been completed.
-
----
-
-## 14.2 Permission Dialog Does Not Appear
-
-Check:
-
-```text
-[ ] Permission is actually required
-[ ] Native configuration is correct
-[ ] Permission was not already granted
-[ ] Permission was not permanently denied
-[ ] Package setup is complete
-[ ] Correct platform is being tested
-[ ] Device settings are not blocking access
-```
-
----
-
-## 14.3 Permission Was Denied Permanently
-
-Do not continuously request the same permission.
-
-Use an appropriate settings flow:
-
-```dart
-await openAppSettings();
-```
-
-Explain to the user why the feature requires the permission.
-
----
-
-## 14.4 Works in Debug but Not Release
-
-Check:
-
-```text
-[ ] AndroidManifest.xml
-[ ] Merged manifest
-[ ] iOS Info.plist
-[ ] Entitlements
-[ ] Capabilities
-[ ] Release signing
-[ ] Target SDK
-[ ] Minimum SDK
-[ ] Plugin configuration
-[ ] Store configuration
-```
-
----
-
-## 14.5 Old Tutorial Uses Storage Permissions
-
-Do not blindly copy it.
-
-Android storage behavior has changed significantly across Android versions.
-
-First determine whether the application actually needs:
-
-```text
-Direct filesystem access
-Media access
-Document picker
-App-specific storage
-```
-
-Then use the platform-supported solution for the target Android versions.
-
----
-
-# 15. App Store and Google Play Considerations
-
-Technical permission configuration is only part of release preparation.
-
-## 15.1 Google Play
-
-Before publishing, review:
-
-```text
-[ ] Requested permissions
-[ ] Why each permission is required
-[ ] Sensitive permission policy requirements
-[ ] Data collection
-[ ] Data safety information
-[ ] Background access
-[ ] Target SDK requirements
-```
-
-Some permissions, particularly highly sensitive permissions such as SMS, call-related access, and background location, may have additional policy requirements.
-
----
-
-## 15.2 Apple App Store
-
-Review:
-
-```text
-[ ] Permission usage descriptions
-[ ] Privacy declarations
-[ ] Data collection
-[ ] Tracking behavior
-[ ] Required capabilities
-[ ] Background modes
-[ ] App privacy information
-```
-
-Apple may reject an application if it requests access that is not justified by the application's functionality.
-
----
-
-## 15.3 Store Compliance Principle
-
-A permission should pass three tests:
-
-```text
-Technical
-    |
-    v
-Does the application need it?
-
-Privacy
-    |
-    v
-Does the application explain its use?
-
-Store policy
-    |
-    v
-Is the requested access allowed and properly declared?
-```
-
----
-
-# 16. Recommended Project Structure
-
-For a larger Flutter application, permission infrastructure can be centralized.
-
-Example:
+## 11. Recommended Project Structure
 
 ```text
 lib/
 ├── core/
-│   ├── permissions/
-│   │   ├── permission_service.dart
-│   │   ├── permission_helper.dart
-│   │   └── permission_result.dart
-│   │
-│   ├── network/
-│   ├── storage/
-│   ├── routing/
-│   └── utils/
-│
-├── features/
-│   ├── authentication/
-│   ├── profile/
-│   ├── referral/
-│   │   └── presentation/
-│   │       └── pages/
-│   │           └── qr_scanner_page.dart
-│   └── notifications/
-│
-└── main.dart
+│   └── permissions/
+│       ├── permission_result.dart   # AppPermissionResult enum
+│       └── permission_service.dart  # Thin OS wrapper (no UI/navigation)
+└── features/
+    └── <feature>/
+        └── presentation/            # Decides WHEN to ask + owns dialogs/fallback UI
 ```
 
-The important architectural principle is:
+Keep business logic and UI dialogs inside the feature layer; keep `PermissionService` strictly responsible for checking/requesting/mapping OS statuses.
+
+---
+
+## 12. Production Checklist & Team Record
+
+### Before Release
+
+- [ ] Audited final release `.aab` merged `AndroidManifest.xml` (no stray plugin permissions)
+- [ ] Verified `<uses-feature android:required="false"/>` where hardware is optional
+- [ ] Verified `ios/Runner/Info.plist`, `ios/Podfile` macros (CocoaPods), `UIBackgroundModes`, and `PrivacyInfo.xcprivacy`
+- [ ] Removed unused permissions/macros across all build variants
+- [ ] Updated Google Play Data Safety / sensitive permission declarations across **all** active tracks
+- [ ] Updated App Store Privacy labels and usage descriptions
+- [ ] Tested fresh install, upgrade, revoke-in-Settings, and release build on real devices
+
+### Team Native-Integration Record
+
+Log this in your PR or internal wiki whenever adding/updating a native plugin:
 
 ```text
-Permission Service
-        |
-        | provides permission operations
-        v
-Feature
-        |
-        | decides when permission is needed
-        v
-User interaction
-```
-
-For example:
-
-```text
-PermissionService
-    -> requestCamera()
-
-QRScannerFeature
-    -> decides camera is required
-```
-
-The permission service should not decide business logic such as when a QR scanner should appear.
-
----
-
-# 17. Permission Matrix
-
-Every production application should maintain a permission matrix.
-
-Example:
-
-| Feature | Capability | Android | iOS | Runtime Request | Required |
-|---|---|---:|---:|---:|---:|
-| QR Scanner | Camera | Yes | Yes | Yes | Yes |
-| Profile image capture | Camera | Yes | Yes | Yes | Optional |
-| Profile image selection | Photos/Media | Version dependent | Yes | Version dependent | Optional |
-| Push notifications | Notifications | Version dependent | Yes | Yes | Optional |
-| Current location | Location | Yes | Yes | Yes | Feature dependent |
-| Voice message | Microphone | Yes | Yes | Yes | Optional |
-| Biometric login | Biometrics | Yes | Yes | Yes | Optional |
-| Contact import | Contacts | Yes | Yes | Yes | Optional |
-| Bluetooth device | Bluetooth | Version dependent | Version dependent | Yes | Feature dependent |
-
-This table should be updated whenever a platform-dependent package or feature is added.
-
----
-
-# 18. Production Checklist
-
-## 18.1 Before Development
-
-```text
-[ ] Identify every native capability required
-[ ] Review package documentation
-[ ] Identify Android requirements
-[ ] Identify iOS requirements
-[ ] Identify runtime permission requirements
-[ ] Identify capabilities and entitlements
-[ ] Identify background requirements
-[ ] Identify store policy implications
-```
-
-## 18.2 During Development
-
-```text
-[ ] Add only required native configuration
-[ ] Implement runtime permission handling
-[ ] Request permission in context
-[ ] Handle denial
-[ ] Handle permanent denial where applicable
-[ ] Provide a fallback where possible
-[ ] Test on real devices
-```
-
-## 18.3 Before Release
-
-```text
-[ ] Remove unused permissions
-[ ] Review AndroidManifest.xml
-[ ] Review Info.plist
-[ ] Review entitlements
-[ ] Review capabilities
-[ ] Review background modes
-[ ] Test fresh installation
-[ ] Test application upgrade
-[ ] Test permission changes from Settings
-[ ] Verify privacy disclosures
-[ ] Verify Google Play requirements
-[ ] Verify App Store requirements
-```
-
----
-
-# 19. Frequently Asked Questions
-
-## Does every Flutter package require a permission?
-
-No.
-
-Many packages only perform Dart-level functionality and require no sensitive native access.
-
-Examples may include:
-
-```text
-State management
-JSON serialization
-Date formatting
-HTTP clients
-Local business logic
-```
-
-Always check the package documentation.
-
----
-
-## Does installing `permission_handler` automatically grant permissions?
-
-No.
-
-It provides APIs for checking/requesting permissions. The operating system still controls whether access is granted.
-
----
-
-## Do I need both Android and iOS configuration?
-
-If the feature is used on both platforms and both platforms require configuration, yes.
-
-Android and iOS have separate permission systems.
-
----
-
-## Should all permissions be requested when the app starts?
-
-No.
-
-Request them when the related feature needs them.
-
----
-
-## Can users change permission after granting it?
-
-Yes.
-
-Users can change permissions through device settings.
-
-Therefore, applications should re-check important permissions when returning to the foreground.
-
----
-
-## Does a camera package always require camera permission?
-
-If the package actually uses the device camera, camera authorization is normally required.
-
-However, the exact native setup depends on the package and platform implementation.
-
----
-
-## Is storage permission always required to select a file?
-
-No.
-
-Modern Android and iOS provide system pickers that can allow users to explicitly select files without giving an application broad storage access.
-
----
-
-## Is showing a map the same as requesting location?
-
-No.
-
-Displaying a map and accessing the user's current location are separate capabilities.
-
----
-
-## Does push notification setup only require notification permission?
-
-No.
-
-Push notification systems can also require:
-
-```text
-Platform configuration
-APNs
-Firebase configuration
-Device tokens
-Background/foreground handling
-Server-side delivery
-```
-
----
-
-## Can I copy permission configuration from another Flutter project?
-
-You can use it as a reference, but do not copy it blindly.
-
-The correct configuration depends on:
-
-```text
-Package
-Package version
-Flutter version
-Android API level
-Target SDK
-iOS deployment target
-Actual application features
-```
-
----
-
-# 20. Key Principles
-
-The following principles should guide permission implementation in every Flutter project.
-
-### 1. Request the minimum access necessary.
-
-### 2. Request permission in context.
-
-### 3. Explain sensitive access clearly.
-
-### 4. Never assume that package installation completes native setup.
-
-### 5. Always read the package's platform-specific documentation.
-
-### 6. Treat Android and iOS as separate permission systems.
-
-### 7. Handle denial gracefully.
-
-### 8. Handle permanent denial where applicable.
-
-### 9. Re-check permissions after returning from system settings.
-
-### 10. Test on real devices.
-
-### 11. Remove unused permissions before production.
-
-### 12. Keep privacy disclosures consistent with actual behavior.
-
-### 13. Do not use broad permissions when a narrower platform API is sufficient.
-
-### 14. Consider Android API-level and iOS-version differences.
-
-### 15. Review Google Play and App Store policies before release.
-
----
-
-# 21. References
-
-When implementing a platform-dependent Flutter feature, use the following sources in this order:
-
-1. The official Flutter documentation
-2. The official package/plugin documentation
-3. Android Developers documentation
-4. Apple Developer documentation
-5. Google Play policy documentation
-6. App Store Review Guidelines
-
-Useful official resources:
-
-- Flutter documentation: https://docs.flutter.dev/
-- Android permissions: https://developer.android.com/guide/topics/permissions/overview
-- Android permission changes: https://developer.android.com/about/versions
-- Apple developer documentation: https://developer.apple.com/documentation/
-- Apple privacy documentation: https://developer.apple.com/privacy/
-- Apple App Store Review Guidelines: https://developer.apple.com/app-store/review/guidelines/
-- Google Play policy center: https://support.google.com/googleplay/android-developer/
-- `permission_handler`: https://pub.dev/packages/permission_handler
-
----
-
-# Appendix A — Quick Decision Guide
-
-When adding a new Flutter package, ask:
-
-```text
-Does it access hardware or sensitive user data?
-        |
-       NO
-        |
-        v
-Probably no sensitive permission required.
-Still check package documentation.
-        |
-       YES
-        |
-        v
-What capability?
-        |
-        +---- Camera
-        |
-        +---- Photos / Media
-        |
-        +---- Location
-        |
-        +---- Microphone
-        |
-        +---- Notifications
-        |
-        +---- Bluetooth
-        |
-        +---- Contacts
-        |
-        +---- Calendar
-        |
-        +---- Biometrics
-        |
-        +---- Other
-                |
-                v
-Check Android requirements
-        |
-        v
-Check iOS requirements
-        |
-        v
-Check runtime permission
-        |
-        v
-Check capabilities/background requirements
-        |
-        v
-Implement
-        |
-        v
-Test
-        |
-        v
-Review store/privacy requirements
-```
-
----
-
-# Appendix B — Minimal Permission Implementation Pattern
-
-A reusable implementation pattern is:
-
-```dart
-Future<bool> requestPermission(Permission permission) async {
-    final status = await permission.status;
-
-    if (status.isGranted) {
-        return true;
-    }
-
-    if (status.isPermanentlyDenied) {
-        await openAppSettings();
-        return false;
-    }
-
-    final result = await permission.request();
-
-    return result.isGranted;
-}
-```
-
-Example:
-
-```dart
-final cameraAllowed = await requestPermission(Permission.camera);
-
-if (!cameraAllowed) {
-    return;
-}
-
-openCamera();
-```
-
-The implementation should still be adapted to the application's UX and the exact behavior of the target permission.
-
----
-
-# Appendix C — Native Configuration Quick Reference
-
-## Android
-
-Primary file:
-
-```text
-android/app/src/main/AndroidManifest.xml
-```
-
-Typical declaration:
-
-```xml
-<uses-permission android:name="android.permission.CAMERA"/>
-```
-
-Additional native configuration may exist in:
-
-```text
-android/app/build.gradle
-android/app/build.gradle.kts
-android/gradle.properties
-Kotlin/Java source
-resources
-services
-receivers
-intent filters
-```
-
----
-
-## iOS
-
-Primary file:
-
-```text
-ios/Runner/Info.plist
-```
-
-Typical declaration:
-
-```xml
-<key>NSCameraUsageDescription</key>
-<string>This app uses the camera to scan QR codes.</string>
-```
-
-Additional native configuration may exist in:
-
-```text
-ios/Runner/*.entitlements
-ios/Runner/AppDelegate.swift
-ios/Runner/AppDelegate.m
-Xcode Capabilities
-Background Modes
-Associated Domains
-URL Schemes
-Pod configuration
-```
-
----
-
-# Appendix D — Recommended Team Rule
-
-For every new package that interacts with native functionality, add a short entry to the project's internal native-integration record:
-
-```text
-Package:
-Version:
+Package & Version:
 Feature:
-Android permissions:
-iOS usage descriptions:
-Runtime permission:
-Capabilities:
-Background modes:
-Minimum Android SDK:
-Minimum iOS version:
-Store considerations:
-Tested devices:
-Notes:
+Android permissions (+ maxSdkVersion / usesPermissionFlags):
+Android Gradle / MainActivity / <queries> changes:
+iOS Info.plist keys:
+iOS Podfile macros / Entitlements / UIBackgroundModes / PrivacyInfo:
+Min Android SDK / Min iOS target:
+Store policy declarations needed:
+Tested devices & OS versions:
 ```
-
-This makes future maintenance significantly easier and prevents native configuration from becoming undocumented project knowledge.
 
 ---
 
-## Conclusion
+## 13. References
 
-Flutter provides a shared application layer, but Android and iOS remain independent operating systems with their own security, privacy, and platform rules.
-
-The safest mental model is:
-
-```text
-Flutter Package
-      +
-Native Platform Configuration
-      +
-Runtime Permission
-      +
-User Consent
-      +
-Feature-specific Handling
-      +
-Testing
-      +
-Privacy / Store Compliance
-      =
-Production-ready Native Integration
-```
-
-A well-maintained permission configuration is not only about making a feature work. It protects users, reduces unexpected crashes, improves the user experience, simplifies maintenance, and helps keep the application compliant with platform policies.
+1. [Flutter Documentation](https://docs.flutter.dev/)
+2. [`permission_handler` on pub.dev](https://pub.dev/packages/permission_handler)
+3. [Android Permissions Overview](https://developer.android.com/guide/topics/permissions/overview)
+4. [Android Behavior Changes by API Level](https://developer.android.com/about/versions)
+5. [Google Play Photo and Video Permissions Policy](https://support.google.com/googleplay/android-developer/answer/14115180)
+6. [Apple Developer Privacy & Manifests](https://developer.apple.com/privacy/)
+7. [Apple App Store Review Guidelines](https://developer.apple.com/app-store/review/guidelines/)
